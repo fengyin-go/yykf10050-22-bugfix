@@ -15,6 +15,8 @@ class BaseModuleService:
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
     ACTION_HOLD = None
+    # after_create 里要联动写入的其他模块，登记事务需要一并纳入同一原子事务。
+    EXTRA_MODULES: list[str] = []
 
     def list_entries(
         self,
@@ -45,7 +47,7 @@ class BaseModuleService:
         return store.find(self.MODULE, entry_id)
 
     def create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
-        with store.edit(self.MODULE):
+        with store.edit(self.MODULE, *self.EXTRA_MODULES):
             return self._create_entry(values)
 
     def _create_entry(self, values: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:

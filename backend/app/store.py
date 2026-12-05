@@ -15,6 +15,9 @@ class Store:
         self.path = Path(os.environ.get("WORKBENCH_DB", "runtime/workbench.sqlite3"))
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.active = ContextVar("workbench_transaction", default=None)
+        self._init_db()
+
+    def _init_db(self):
         with closing(self.connect()) as db, db:
             db.execute(
                 "CREATE TABLE IF NOT EXISTS modules (name TEXT PRIMARY KEY, records TEXT NOT NULL)"
@@ -26,22 +29,55 @@ class Store:
                     for name, rows in SEED_ROWS.items()
                 ],
             )
+            self._migrate(db)
+
+    def _migrate(self, db):
+        """老数据补齐：风险评估新增来源/关联合同字段后，历史记录按人工登记兜底。"""
+        row = db.execute(
+            "SELECT records FROM modules WHERE name=?", ("risk_result",)
+        ).fetchone()
+        if row is None:
+            return
+        records = json.loads(row[0])
+        changed = False
+        for item in records:
+            if "来源" not in item:
+                item["来源"] = "人工登记"
+                changed = True
+            if "关联合同" not in item:
+                item["关联合同"] = ""
+                changed = True
+        if changed:
+            db.execute(
+                "UPDATE modules SET records=? WHERE name=?",
+                (json.dumps(records, ensure_ascii=False), "risk_result"),
+            )
+
+    def reopen(self, path: str | os.PathLike | None = None) -> None:
+        """重新打开数据库文件：传入新路径用于切换库，不传则按当前路径模拟进程重启。"""
+        if path is not None:
+            self.path = Path(path)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit(self, *modules: str):
+        """跨模块原子写事务：同一连接、同一 BEGIN IMMEDIATE，全部模块一起提交或一起回滚。"""
+        names = tuple(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            snapshot = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, names, snapshot))
             try:
                 yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                for name in names:
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(snapshot[name], ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
 
@@ -58,8 +94,8 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, names, snapshot = active
+            return snapshot[module] if module in names else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
